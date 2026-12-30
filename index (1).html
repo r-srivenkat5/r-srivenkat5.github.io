@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valikatti Offline</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;font:16px system-ui,sans-serif;background:#10231f;color:#fff}
+  header{display:flex;gap:6px;padding:8px}
+  input{flex:1;min-width:0;font-size:16px;padding:10px;border:0;border-radius:6px}
+  button{padding:10px;border:0;border-radius:6px;background:#ffc83d;font-weight:700}
+  #map{flex:1;background:#f4f4ef}
+  #info{padding:12px}
+</style>
+</head>
+<body>
+<header>
+  <input id="q" list="names" placeholder="Where to?" aria-label="Destination">
+  <datalist id="names"></datalist>
+  <button id="go">Go</button>
+  <button id="from">Set start</button>
+</header>
+<div id="map"></div>
+<div id="info">Loading…</div>
+<script>
+const CENTER = [12.925, 80.117], RADIUS = 5000; // Tambaram, metres
+const $ = id => document.getElementById(id);
+const say = t => $('info').textContent = t;
+const map = L.map('map', { preferCanvas: true }).setView(CENTER, 14);
+map.attributionControl.addAttribution('Map data &copy; OpenStreetMap contributors');
+
+const nodes = new Map(), graph = new Map();
+let usable = [], places = [], saved = [];
+let me, start, dest, line, startMark, endMark, dot, picking = false, last = 0;
+try { saved = JSON.parse(localStorage.getItem('places')) || []; } catch {}
+
+async function getData() {
+  const cache = await caches.open('map-data');
+  let res = await cache.match('tambaram');
+  if (!res) {
+    say('Downloading Tambaram once. Keep internet on…');
+    const a = `(around:${RADIUS},${CENTER})`;
+    const q = `[out:json][timeout:90];
+      way["highway"~"^(trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$"]${a};
+      out body; >; out skel qt;
+      nwr["name"][!"highway"]${a}; out center;`;
+    res = await fetch('https://overpass-api.de/api/interpreter',
+      { method: 'POST', body: new URLSearchParams({ data: q }) });
+    if (!res.ok) throw new Error('download failed');
+    const data = await res.clone().json();
+    if (!data.elements.length || data.remark) throw new Error('incomplete data');
+    await cache.put('tambaram', res.clone());
+  }
+  return res.json();
+}
+
+function link(a, b, d) {
+  if (!graph.has(a)) graph.set(a, []);
+  if (!graph.has(b)) graph.set(b, []);
+  if (d !== null) graph.get(a).push([b, d]);
+}
+
+function build(data) {
+  const els = data.elements;
+  for (const e of els) if (e.type === 'node') nodes.set(e.id, L.latLng(e.lat, e.lon));
+  for (const e of els) {
+    const t = e.tags || {};
+    if (e.type === 'way' && t.highway && e.nodes) {
+      const back = t.oneway === '-1';
+      const one = back || t.oneway === 'yes' || t.junction === 'roundabout';
+      for (let i = 1; i < e.nodes.length; i++) {
+        let a = e.nodes[i - 1], b = e.nodes[i];
+        if (back) [a, b] = [b, a];
+        const d = nodes.get(a).distanceTo(nodes.get(b));
+        link(a, b, d);
+        link(b, a, one ? null : d);
+      }
+      const big = /trunk|primary|secondary/.test(t.highway);
+      L.polyline(e.nodes.map(n => nodes.get(n)),
+        { color: big ? '#e08a00' : '#9aa5a1', weight: big ? 4 : 2, interactive: false }).addTo(map);
+    } else if (t.name) {
+      const p = e.center || e;
+      places.push({ name: t.name, lat: p.lat, lng: p.lon });
+    }
+  }
+  usable = biggestNetwork();
+}
+
+// ignore small disconnected bits of road when snapping
+function biggestNetwork() {
+  const both = new Map([...graph.keys()].map(k => [k, []]));
+  for (const [a, list] of graph) for (const [b] of list) { both.get(a).push(b); both.get(b).push(a); }
+  const seen = new Set();
+  let best = [];
+  for (const k of graph.keys()) {
+    if (seen.has(k)) continue;
+    const group = [k];
+    seen.add(k);
+    for (let i = 0; i < group.length; i++)
+      for (const n of both.get(group[i])) if (!seen.has(n)) { seen.add(n); group.push(n); }
+    if (group.length > best.length) best = group;
+  }
+  return best;
+}
+
+function nearest(p) {
+  let id, best = Infinity;
+  for (const n of usable) {
+    const d = p.distanceTo(nodes.get(n));
+    if (d < best) { best = d; id = n; }
+  }
+  return best < 500 ? id : null;
+}
+
+// your own A* search
+function astar(s, g) {
+  const heap = [[0, s]], cost = new Map([[s, 0]]), prev = new Map(), done = new Set();
+  const push = x => {
+    let i = heap.push(x) - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p][0] <= x[0]) break;
+      heap[i] = heap[p]; i = p;
+    }
+    heap[i] = x;
+  };
+  const pop = () => {
+    const top = heap[0], x = heap.pop();
+    if (heap.length) {
+      let i = 0;
+      while (2 * i + 1 < heap.length) {
+        let c = 2 * i + 1;
+        if (c + 1 < heap.length && heap[c + 1][0] < heap[c][0]) c++;
+        if (heap[c][0] >= x[0]) break;
+        heap[i] = heap[c]; i = c;
+      }
+      heap[i] = x;
+    }
+    return top;
+  };
+  while (heap.length) {
+    const [, u] = pop();
+    if (u === g) {
+      const path = [u];
+      while (prev.has(path[0])) path.unshift(prev.get(path[0]));
+      return { points: path.map(n => nodes.get(n)), metres: cost.get(g) };
+    }
+    if (done.has(u)) continue;
+    done.add(u);
+    for (const [v, d] of graph.get(u)) {
+      const c = cost.get(u) + d;
+      if (c < (cost.get(v) ?? Infinity)) {
+        cost.set(v, c); prev.set(v, u);
+        push([c + nodes.get(v).distanceTo(nodes.get(g)), v]);
+      }
+    }
+  }
+  return null;
+}
+
+function mark(old, p, color) {
+  if (old) old.remove();
+  return L.circleMarker(p, { radius: 8, color, fillOpacity: 1 }).addTo(map);
+}
+
+function route(fit) {
+  const from = start || me;
+  if (!from) return say('Waiting for GPS. Or tap "Set start", then tap the map.');
+  if (!dest) return;
+  const a = nearest(from), b = nearest(dest);
+  if (!a || !b) return say('That point is outside the saved area.');
+  const r = astar(a, b);
+  if (line) line.remove();
+  if (!r) return say('No route found.');
+  line = L.polyline(r.points, { color: '#1769ff', weight: 6 }).addTo(map);
+  if (fit) map.fitBounds(line.getBounds(), { padding: [30, 30] });
+  say(`${(r.metres / 1000).toFixed(2)} km`);
+}
+
+function setDest(p) { dest = p; endMark = mark(endMark, p, '#d62828'); route(true); }
+
+function list() {
+  $('names').replaceChildren(...[...saved, ...places].map(p => new Option(p.name, p.name)));
+}
+
+$('go').onclick = () => {
+  const q = $('q').value.trim().toLowerCase();
+  if (!q) return;
+  const all = [...saved, ...places];
+  const p = all.find(x => x.name.toLowerCase() === q) || all.find(x => x.name.toLowerCase().includes(q));
+  if (!p) return say('Not found. Long-press the map to save it with this name.');
+  setDest(L.latLng(p.lat, p.lng));
+};
+$('from').onclick = () => { picking = true; say('Tap the start point. Reload to use GPS again.'); };
+map.on('click', e => {
+  if (picking) {
+    picking = false;
+    start = e.latlng;
+    startMark = mark(startMark, start, '#1b8a3a');
+    route(true);
+  } else setDest(e.latlng);
+});
+map.on('contextmenu', e => {
+  const name = prompt('Name this place');
+  if (!name) return;
+  saved.unshift({ name, lat: e.latlng.lat, lng: e.latlng.lng });
+  try { localStorage.setItem('places', JSON.stringify(saved)); } catch {}
+  list();
+  say(`Saved ${name}`);
+});
+
+async function init() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+  try {
+    build(await getData());
+  } catch {
+    return say('Could not download the map. Check internet and reload.');
+  }
+  list();
+  say('Ready. Type a place or tap the map.');
+  navigator.geolocation.watchPosition(pos => {
+    me = L.latLng(pos.coords.latitude, pos.coords.longitude);
+    dot = mark(dot, me, '#7b2cbf');
+    if (!line || !dest || start) return;
+    const P = x => map.options.crs.project(x), pts = line.getLatLngs();
+    let off = Infinity;
+    for (let i = 1; i < pts.length; i++)
+      off = Math.min(off, L.LineUtil.pointToSegmentDistance(P(me), P(pts[i - 1]), P(pts[i])));
+    if (off > 60 && Date.now() - last > 5000) { last = Date.now(); route(false); }
+  }, () => say('Location is off. Allow it, or use "Set start".'), { enableHighAccuracy: true });
+}
+init();
+</script>
+</body>
+</html>
